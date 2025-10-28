@@ -10,7 +10,7 @@ I also don't want to leave my personal devices with others when I'm not actively
 ## About the Solution (work in progress)
 The project goal is to view the camera stream using old iPads (iOS 9.3.5) without needing to install anything else on them.
 
-The camera is on a local wi-fi network.
+The camera is on a local wi-fi network.H
 
 I have an old Mac Mini 2012 which can be used to run utilities and servers. (I also have a NAS on the network, but the Mac Mini is really ideal for this.)
 
