@@ -2,9 +2,11 @@ from flask import Flask, Response, request
 import subprocess
 import re
 import time
+import threading
 
 
 app = Flask(__name__)
+
 
 # !! Replace with your actual RTSP URL:
 # Note: this URL pattern is for a Tapo CP200 camera by TP-Link
@@ -14,7 +16,41 @@ RTSP_URL = "rtsp://USERNAME:PASSWORD@DEVICE_IP_ADDRESS:DEVICE_PORT/stream1"
 #RTSP_URL = "rtsp://USERNAME:PASSWORD@DEVICE_IP_ADDRESS:DEVICE_PORT/stream2"
 
 
-def generate_frames():
+# Shared state for single FFmpeg process serving all clients
+current_frame = None          # The latest frame, shared by all clients
+frame_lock = threading.Lock()  # Protects current_frame
+frame_ready = threading.Event()  # Signals when first frame arrives
+ffmpeg_process = None
+ffmpeg_thread = None
+clients_lock = threading.Lock()
+
+
+def cleanup_ffmpeg():
+    """Forcefully terminate FFmpeg process if running"""
+    global ffmpeg_process
+
+    if ffmpeg_process is not None:
+        print("[Cleanup] Terminating FFmpeg process...")
+        try:
+            ffmpeg_process.terminate()
+            ffmpeg_process.wait(timeout=3)
+        except:
+            try:
+                ffmpeg_process.kill()
+                ffmpeg_process.wait(timeout=1)
+            except:
+                pass
+        ffmpeg_process = None
+        print("[Cleanup] FFmpeg terminated")
+
+
+def ffmpeg_capture_loop():
+    """Background thread that continuously captures frames from FFmpeg"""
+    global current_frame, ffmpeg_process
+
+    # CRITICAL: Clean up any existing process first
+    cleanup_ffmpeg()
+
     # Launch FFmpeg with low-latency settings
     cmd = [
         "ffmpeg",
@@ -32,34 +68,33 @@ def generate_frames():
         "pipe:1"
     ]
 
-    process = subprocess.Popen(
+    ffmpeg_process = subprocess.Popen(
         cmd,
         stdout=subprocess.PIPE,
         stderr=subprocess.DEVNULL,
         bufsize=0  # No buffering
     )
 
+    print(f"FFmpeg started (PID: {ffmpeg_process.pid}), waiting for frames...")
+
     jpeg_pattern = re.compile(b'\xff\xd8.*?\xff\xd9', re.DOTALL)
     buffer = b""
-    last_frame_time = time.time()
-    frame_timeout = 2.0  # Drop frames older than 2 seconds
 
-    print("FFmpeg started, waiting for frames...")
 
     while True:
-        data = process.stdout.read(8192)  # Larger read chunks
+        data = ffmpeg_process.stdout.read(8192)
         if not data:
+            print("[FFmpeg] Stream ended")
             break
 
         buffer += data
-        current_time = time.time()
 
-        # If buffer gets too large, clear old data to prevent lag
-        if len(buffer) > 500000:  # ~500KB
-            print("Buffer overflow, clearing old frames...")
-            buffer = buffer[-100000:]  # Keep only recent data
+        # Prevent buffer overflow
+        if len(buffer) > 500000:
+            print("[FFmpeg] Buffer overflow, clearing...")
+            buffer = buffer[-100000:]
 
-        # Search for complete JPEGs
+        # Extract complete JPEGs
         while True:
             match = jpeg_pattern.search(buffer)
             if not match:
@@ -68,17 +103,31 @@ def generate_frames():
             jpg = match.group(0)
             buffer = buffer[match.end():]
 
-            # Only yield if not too old (drop old frames for live feed)
-            if current_time - last_frame_time < frame_timeout:
-                last_frame_time = current_time
-                yield (b'--frame\r\n'
-                       b'Content-Type: image/jpeg\r\n'
-                       b'Cache-Control: no-cache, no-store, must-revalidate\r\n'
-                       b'Pragma: no-cache\r\n'
-                       b'Expires: 0\r\n\r\n' + jpg + b'\r\n')
-            else:
-                # Skip old frame
-                last_frame_time = current_time
+            # Update shared frame (all clients will read this)
+            with frame_lock:
+                current_frame = jpg
+                frame_ready.set()  # Signal that frames are available
+
+
+def start_ffmpeg_if_needed():
+    """Start FFmpeg thread if not already running"""
+    global ffmpeg_thread
+
+    with clients_lock:
+        # Only start if not running or thread is dead
+        if ffmpeg_thread is None or not ffmpeg_thread.is_alive():
+            # Clean up any zombie process first
+            cleanup_ffmpeg()
+
+            # Reset the frame ready event
+            frame_ready.clear()
+
+            # Start new background thread
+            ffmpeg_thread = threading.Thread(target=ffmpeg_capture_loop, daemon=True)
+            ffmpeg_thread.start()
+            print("[Server] FFmpeg capture thread started")
+
+
 
 
 @app.route('/')
@@ -127,10 +176,36 @@ def stream():
     client_ip = request.remote_addr
     print(f"[CONNECT] Client connected from {client_ip}")
 
-    def generate_with_disconnect():
+    # Ensure FFmpeg is running (only starts once)
+    start_ffmpeg_if_needed()
+
+    def generate_for_client():
+        """Generate frames for this specific client from shared buffer"""
         try:
-            for frame in generate_frames():
-                yield frame
+            # Wait for first frame to be available
+            if not frame_ready.wait(timeout=10):
+                print(f"[WARNING] No frames for {client_ip} after 10s")
+                return
+
+            last_frame = None
+
+            while True:
+                # Get current frame from shared buffer
+                with frame_lock:
+                    frame = current_frame
+
+                # Only send if frame has changed (avoid sending duplicates)
+                if frame and frame != last_frame:
+                    last_frame = frame
+                    yield (b'--frame\r\n'
+                           b'Content-Type: image/jpeg\r\n'
+                           b'Cache-Control: no-cache, no-store, must-revalidate\r\n'
+                           b'Pragma: no-cache\r\n'
+                           b'Expires: 0\r\n\r\n' + frame + b'\r\n')
+
+                # Small delay to prevent busy-waiting
+                time.sleep(0.01)
+
         except GeneratorExit:
             print(f"[DISCONNECT] Client {client_ip} disconnected")
             raise
@@ -138,8 +213,9 @@ def stream():
             print(f"[ERROR] Stream error for {client_ip}: {e}")
             raise
 
+
     response = Response(
-        generate_with_disconnect(),
+        generate_for_client(),
         mimetype='multipart/x-mixed-replace; boundary=frame'
     )
 
@@ -153,5 +229,5 @@ def stream():
 
 
 if __name__ == "__main__":
-    # Disable Flask's threaded mode for more predictable streaming
-    app.run(host='0.0.0.0', port=5000, threaded=False)
+    # threaded=True allows multiple simultaneous client connections
+    app.run(host='0.0.0.0', port=5000, threaded=True)
